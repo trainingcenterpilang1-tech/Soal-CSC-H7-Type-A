@@ -12,11 +12,13 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { ExamResult, Question, ExamConfig } from '../types';
+import { getPrefilledGFormUrl } from '../lib/gformService';
 
 interface ResultScreenProps {
   result: ExamResult;
   questions?: Question[];
   config: ExamConfig;
+  gformUrl?: string;
   deliveredToSheet?: boolean;
   onGoToLeaderboard: () => void;
   onRetakeExam: () => void;
@@ -26,11 +28,13 @@ interface ResultScreenProps {
 export const ResultScreen: React.FC<ResultScreenProps> = ({
   result,
   config,
+  gformUrl,
   deliveredToSheet,
   onRetakeExam,
   onBackToLogin,
 }) => {
   const isPassed = result.skor >= config.passingGrade;
+  const liveGFormHref = getPrefilledGFormUrl(result, gformUrl);
 
   useEffect(() => {
     if (isPassed) {
@@ -236,7 +240,7 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
           )}
 
           <a
-            href={result.gformUrl || 'https://docs.google.com/forms/d/e/1FAIpQLSfzDkuspFeo7AeQmTmrQbhk3Mpd6mP0Wtg3m119qL8z72QT9A/viewform'}
+            href={liveGFormHref}
             target="_blank"
             rel="noreferrer"
             className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-colors flex items-center justify-center gap-1.5"

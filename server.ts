@@ -29,6 +29,7 @@ interface ServerConfig {
   appsScriptUrl: string;
   spreadsheetId: string;
   spreadsheetUrl: string;
+  gformUrl?: string;
   googleAuthToken?: string;
   examConfig?: ExamConfig;
 }
@@ -36,6 +37,7 @@ interface ServerConfig {
 const DEFAULT_SPREADSHEET_ID = '1Rxb_sZGIgmUFhLhMVG65I-qpdi-v1tpj_c2tAZHsKiQ';
 const DEFAULT_SPREADSHEET_URL = 'https://docs.google.com/spreadsheets/d/1Rxb_sZGIgmUFhLhMVG65I-qpdi-v1tpj_c2tAZHsKiQ/edit?gid=537994683#gid=537994683';
 const DEFAULT_APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzmif0OC750DvnqekRcCSJ1JLNCmu--5Pe-pSaig78OL9oOPaFPxB9Cek45GyB8Mfx4/exec';
+const DEFAULT_GFORM_VIEW_URL = 'https://docs.google.com/forms/d/e/1FAIpQLSfzDkuspFeo7AeQmTmrQbhk3Mpd6mP0Wtg3m119qL8z72QT9A/viewform';
 
 const DEFAULT_EXAM_CONFIG: ExamConfig = {
   durasiMenit: 20,
@@ -58,6 +60,7 @@ function readServerConfig(): ServerConfig {
         appsScriptUrl: (isOldScript || !parsed.appsScriptUrl) ? DEFAULT_APPS_SCRIPT_URL : parsed.appsScriptUrl,
         spreadsheetId: (isOldId || !parsed.spreadsheetId) ? DEFAULT_SPREADSHEET_ID : parsed.spreadsheetId,
         spreadsheetUrl: (isOldId || !parsed.spreadsheetUrl) ? DEFAULT_SPREADSHEET_URL : parsed.spreadsheetUrl,
+        gformUrl: typeof parsed.gformUrl === 'string' && parsed.gformUrl.trim().startsWith('http') ? parsed.gformUrl.trim() : DEFAULT_GFORM_VIEW_URL,
         googleAuthToken: parsed.googleAuthToken || undefined,
         examConfig: parsed.examConfig ? { ...DEFAULT_EXAM_CONFIG, ...parsed.examConfig } : DEFAULT_EXAM_CONFIG,
       };
@@ -69,6 +72,7 @@ function readServerConfig(): ServerConfig {
     appsScriptUrl: DEFAULT_APPS_SCRIPT_URL,
     spreadsheetId: DEFAULT_SPREADSHEET_ID,
     spreadsheetUrl: DEFAULT_SPREADSHEET_URL,
+    gformUrl: DEFAULT_GFORM_VIEW_URL,
     examConfig: DEFAULT_EXAM_CONFIG,
   };
 }
@@ -89,10 +93,10 @@ if (!fs.existsSync(CONFIG_FILE)) {
   saveServerConfig(serverConfig);
 }
 
-// Automatically sync persistent exam config from Supabase Cloud Database on server startup
+// Automatically sync persistent exam & GForm config from Supabase Cloud Database on server startup
 async function syncConfigFromSupabase() {
   try {
-    const res = await fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?select=nama&nip=eq.__CONFIG_EXAM__`, {
+    const res = await fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?select=nip,nama&nip=in.(__CONFIG_EXAM__,__CONFIG_GFORM__)`, {
       headers: {
         'apikey': PERMANENT_SUPABASE_ANON_KEY,
         'Authorization': `Bearer ${PERMANENT_SUPABASE_ANON_KEY}`,
@@ -100,11 +104,20 @@ async function syncConfigFromSupabase() {
     });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data) && data[0]?.nama) {
-        const parsed = JSON.parse(data[0].nama);
-        if (parsed && typeof parsed === 'object') {
-          saveServerConfig({ examConfig: { ...DEFAULT_EXAM_CONFIG, ...parsed } });
-          console.log('[Server] Successfully synchronized live exam config from Supabase Cloud Database:', parsed);
+      if (Array.isArray(data)) {
+        for (const row of data) {
+          if (row?.nip === '__CONFIG_EXAM__' && row?.nama) {
+            try {
+              const parsed = JSON.parse(row.nama);
+              if (parsed && typeof parsed === 'object') {
+                saveServerConfig({ examConfig: { ...DEFAULT_EXAM_CONFIG, ...parsed } });
+                console.log('[Server] Successfully synchronized live exam config from Supabase Cloud Database:', parsed);
+              }
+            } catch {}
+          } else if (row?.nip === '__CONFIG_GFORM__' && typeof row?.nama === 'string' && row.nama.trim().startsWith('http')) {
+            saveServerConfig({ gformUrl: row.nama.trim() });
+            console.log('[Server] Successfully synchronized live GForm URL from Supabase Cloud Database:', row.nama.trim());
+          }
         }
       }
     }
@@ -265,6 +278,41 @@ app.post('/api/exam/config', (req: Request, res: Response) => {
     success: true,
     message: 'Pengaturan ujian (Durasi, KKM, Status) berhasil disimpan di server dan diterapkan ke seluruh peserta!',
     config: serverConfig.examConfig,
+  });
+});
+
+// API: Get Server GForm Config
+app.get('/api/gform/config', (req: Request, res: Response) => {
+  res.json({
+    success: true,
+    gformUrl: serverConfig.gformUrl || DEFAULT_GFORM_VIEW_URL,
+  });
+});
+
+// API: Save Server GForm Config (Synchronizes across all devices/participants)
+app.post('/api/gform/config', (req: Request, res: Response) => {
+  const { gformUrl } = req.body;
+  if (!gformUrl || typeof gformUrl !== 'string' || !gformUrl.trim().startsWith('http')) {
+    return res.status(400).json({ success: false, message: 'URL Google Form tidak valid.' });
+  }
+
+  const cleanUrl = gformUrl.trim();
+  saveServerConfig({ gformUrl: cleanUrl });
+
+  fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?nip=eq.__CONFIG_GFORM__`, {
+    method: 'PATCH',
+    headers: {
+      'apikey': PERMANENT_SUPABASE_ANON_KEY,
+      'Authorization': `Bearer ${PERMANENT_SUPABASE_ANON_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ nama: cleanUrl }),
+  }).catch(() => {});
+
+  return res.json({
+    success: true,
+    message: 'Link Google Form berhasil disimpan di server dan diterapkan ke seluruh peserta!',
+    gformUrl: serverConfig.gformUrl,
   });
 });
 
@@ -487,9 +535,13 @@ app.post('/api/gform/submit', async (req: Request, res: Response) => {
       }
     }
 
+    const fallbackResponseUrl = serverConfig.gformUrl
+      ? serverConfig.gformUrl.replace(/\/viewform.*$/, '/formResponse')
+      : GFORM_RESPONSE_URL;
+
     const targetResponseUrl = (responseUrl && typeof responseUrl === 'string' && responseUrl.trim().startsWith('http'))
       ? responseUrl.trim()
-      : GFORM_RESPONSE_URL;
+      : fallbackResponseUrl;
 
     const response = await fetch(targetResponseUrl, {
       method: 'POST',

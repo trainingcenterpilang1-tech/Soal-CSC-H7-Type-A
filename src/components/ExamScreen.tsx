@@ -23,6 +23,7 @@ interface ExamScreenProps {
   participant: Participant;
   questions: Question[];
   config: ExamConfig;
+  gformUrl?: string;
   onFinishExam: (result: ExamResult, deliveredToSheet?: boolean) => void;
   onCancelExam: () => void;
 }
@@ -31,6 +32,7 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
   participant,
   questions,
   config,
+  gformUrl,
   onFinishExam,
   onCancelExam,
 }) => {
@@ -155,6 +157,8 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
   questionsRef.current = questions;
   const configRef = useRef<ExamConfig>(config);
   configRef.current = config;
+  const gformUrlRef = useRef<string | undefined>(gformUrl);
+  gformUrlRef.current = gformUrl;
   const participantRef = useRef<Participant>(participant);
   participantRef.current = participant;
   const onFinishExamRef = useRef(onFinishExam);
@@ -256,7 +260,7 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
     try {
       submitRes = await submitResultToSheet(result);
       result.deliveredToGForm = true;
-      result.gformUrl = getPrefilledGFormUrl(result);
+      result.gformUrl = getPrefilledGFormUrl(result, gformUrlRef.current);
     } catch (e) {
       console.warn('Failed to submit result to sheet:', e);
     }

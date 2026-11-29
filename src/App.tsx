@@ -38,6 +38,7 @@ import {
   syncServerSpreadsheetConfig,
   SYNC_EVENT_NAME,
 } from './lib/sheetsService';
+import { fetchServerGFormUrl, getCustomGFormUrl } from './lib/gformService';
 import { AlertCircle, CheckCircle2, FileSpreadsheet, Lock, Smartphone } from 'lucide-react';
 
 export default function App() {
@@ -59,6 +60,7 @@ export default function App() {
   const [questions, setQuestions] = useState<Question[]>(getCachedQuestions());
   const [results, setResults] = useState<ExamResult[]>(getCachedResults());
   const [config, setConfig] = useState<ExamConfig>(getCachedConfig());
+  const [gformUrl, setGformUrl] = useState<string>(getCustomGFormUrl());
 
   // Google Sheets Connection & Sync Status
   const [syncStatus, setSyncStatus] = useState<SheetSyncStatus>({
@@ -85,9 +87,10 @@ export default function App() {
   const syncDataFromSheets = useCallback(async (silent: boolean = false) => {
     setSyncStatus((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
-      // Sync live exam config & participants from Cloud Database & Google Sheets
-      const [serverCfg, fetchedPeserta, fetchedLogin, fetchedQuestions, fetchedResults] = await Promise.all([
+      // Sync live exam config, GForm URL & participants from Cloud Database & Google Sheets
+      const [serverCfg, serverGFormUrl, fetchedPeserta, fetchedLogin, fetchedQuestions, fetchedResults] = await Promise.all([
         fetchServerExamConfig(),
+        fetchServerGFormUrl(),
         fetchDataPesertaFromSheet(),
         fetchDataLoginFromSheet(),
         fetchQuestionsFromSheet(),
@@ -96,6 +99,9 @@ export default function App() {
 
       if (serverCfg) {
         setConfig(serverCfg);
+      }
+      if (serverGFormUrl) {
+        setGformUrl(serverGFormUrl);
       }
 
       // Synchronize both dataPeserta and dataLogin from Supabase Data_Peserta
@@ -171,10 +177,15 @@ export default function App() {
 
   // Fetch live sheets data immediately on mount and setup auto-sync
   useEffect(() => {
-    // 1. Immediately fetch latest live configuration from Cloud Database
+    // 1. Immediately fetch latest live configuration & GForm link from Cloud Database
     fetchServerExamConfig().then((serverCfg) => {
       if (serverCfg) {
         setConfig(serverCfg);
+      }
+    });
+    fetchServerGFormUrl().then((serverGForm) => {
+      if (serverGForm) {
+        setGformUrl(serverGForm);
       }
     });
 
@@ -440,6 +451,7 @@ export default function App() {
                   participant={currentParticipant}
                   questions={questions}
                   config={config}
+                  gformUrl={gformUrl}
                   onFinishExam={handleFinishExam}
                   onCancelExam={() => {
                     if (confirm('Batalkan ujian dan kembali ke menu login?')) {
@@ -455,6 +467,7 @@ export default function App() {
                   result={activeResult}
                   questions={questions}
                   config={config}
+                  gformUrl={gformUrl}
                   deliveredToSheet={resultDeliveredToSheet}
                   onGoToLeaderboard={() => {}}
                   onRetakeExam={() => {
@@ -497,6 +510,11 @@ export default function App() {
                 questions={questions}
                 results={results}
                 config={config}
+                gformUrl={gformUrl}
+                onUpdateGFormUrl={(newUrl) => {
+                  setGformUrl(newUrl);
+                  showToast('Link Google Form berhasil disimpan & diterapkan ke seluruh peserta!', 'success');
+                }}
                 onUpdateConfig={(newConfig) => {
                   setConfig(newConfig);
                   saveCachedConfig(newConfig);

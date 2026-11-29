@@ -1,4 +1,10 @@
 import { ExamResult } from '../types';
+import {
+  SUPABASE_URL,
+  SUPABASE_ANON_KEY,
+  SUPABASE_TABLE_DATA_PESERTA,
+} from '../data/defaultData';
+import { triggerAppSync } from './sheetsService';
 
 export const DEFAULT_GFORM_VIEW_URL =
   'https://docs.google.com/forms/d/e/1FAIpQLSfzDkuspFeo7AeQmTmrQbhk3Mpd6mP0Wtg3m119qL8z72QT9A/viewform';
@@ -7,19 +13,52 @@ export const DEFAULT_GFORM_RESPONSE_URL =
   'https://docs.google.com/forms/d/e/1FAIpQLSfzDkuspFeo7AeQmTmrQbhk3Mpd6mP0Wtg3m119qL8z72QT9A/formResponse';
 
 const GFORM_STORAGE_KEY = 'stm_custom_gform_url';
+const SUPABASE_GFORM_KEY = '__CONFIG_GFORM__';
+
+export function isValidGFormUrl(url: string): boolean {
+  const clean = url.trim();
+  return Boolean(
+    clean &&
+      clean.startsWith('http') &&
+      (clean.includes('docs.google.com/forms') || clean.includes('forms.gle/'))
+  );
+}
+
+export function normalizeGFormViewUrl(url: string): string {
+  const clean = url.trim();
+  if (!clean) return DEFAULT_GFORM_VIEW_URL;
+
+  if (clean.includes('docs.google.com/forms')) {
+    // Convert /edit or /formResponse or /viewform?usp=... to clean /viewform
+    if (/\/(viewform|edit|formResponse)(\?.*)?(#.*)?$/i.test(clean)) {
+      return clean.replace(/\/(viewform|edit|formResponse)(\?.*)?(#.*)?$/i, '/viewform');
+    }
+    if (!clean.endsWith('/viewform')) {
+      return clean.replace(/\/+$/, '') + '/viewform';
+    }
+  }
+  return clean;
+}
 
 export function getCustomGFormUrl(): string {
   try {
     const saved = localStorage.getItem(GFORM_STORAGE_KEY);
-    if (saved && saved.trim().startsWith('http')) {
-      return saved.trim();
+    if (saved && isValidGFormUrl(saved)) {
+      return normalizeGFormViewUrl(saved);
     }
   } catch {}
   return DEFAULT_GFORM_VIEW_URL;
 }
 
-export function getGFormResponseUrl(): string {
-  const viewUrl = getCustomGFormUrl();
+export function saveCachedGFormUrl(url: string): void {
+  try {
+    const normalized = normalizeGFormViewUrl(url);
+    localStorage.setItem(GFORM_STORAGE_KEY, normalized);
+  } catch {}
+}
+
+export function getGFormResponseUrl(overrideViewUrl?: string): string {
+  const viewUrl = overrideViewUrl ? normalizeGFormViewUrl(overrideViewUrl) : getCustomGFormUrl();
   // Convert viewform or viewform?usp=... to formResponse
   if (viewUrl.includes('/viewform')) {
     return viewUrl.replace(/\/viewform.*$/, '/formResponse');
@@ -33,13 +72,14 @@ export function getGFormResponseUrl(): string {
 export function saveCustomGFormUrl(url: string): { success: boolean; message: string } {
   try {
     const clean = url.trim();
-    if (!clean || !clean.includes('docs.google.com/forms')) {
+    if (!isValidGFormUrl(clean)) {
       return {
         success: false,
-        message: 'Link Google Form tidak valid. Pastikan link diawali dengan https://docs.google.com/forms/...',
+        message: 'Link Google Form tidak valid. Pastikan link diawali https://docs.google.com/forms/... atau https://forms.gle/...',
       };
     }
-    localStorage.setItem(GFORM_STORAGE_KEY, clean);
+    const normalized = normalizeGFormViewUrl(clean);
+    localStorage.setItem(GFORM_STORAGE_KEY, normalized);
     return {
       success: true,
       message: 'Link Google Form baru berhasil disimpan dan diterapkan!',
@@ -56,6 +96,160 @@ export function resetCustomGFormUrl(): void {
   try {
     localStorage.removeItem(GFORM_STORAGE_KEY);
   } catch {}
+}
+
+export async function fetchServerGFormUrl(): Promise<string | null> {
+  // 1. Primary: Query Supabase Cloud Database row (__CONFIG_GFORM__)
+  // Ensures Vercel, mobile devices, and Incognito browsers get the live updated link
+  try {
+    const supabaseUrl = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE_DATA_PESERTA}?select=nama&nip=eq.${SUPABASE_GFORM_KEY}`;
+    const res = await fetch(supabaseUrl, {
+      method: 'GET',
+      headers: {
+        'apikey': SUPABASE_ANON_KEY,
+        'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+        'Accept': 'application/json',
+      },
+      cache: 'no-store',
+    });
+
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0 && typeof rows[0]?.nama === 'string') {
+        const rawUrl = rows[0].nama.trim();
+        if (isValidGFormUrl(rawUrl)) {
+          const normalized = normalizeGFormViewUrl(rawUrl);
+          saveCachedGFormUrl(normalized);
+          return normalized;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[GForm] Direct Supabase GForm fetch error:', err);
+  }
+
+  // 2. Secondary: Fallback to Express server API /api/gform/config
+  try {
+    const res = await fetch('/api/gform/config', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && typeof data.gformUrl === 'string' && isValidGFormUrl(data.gformUrl)) {
+        const normalized = normalizeGFormViewUrl(data.gformUrl);
+        saveCachedGFormUrl(normalized);
+        return normalized;
+      }
+    }
+  } catch {
+    // Ignore offline / static hosting 404
+  }
+
+  return null;
+}
+
+export async function saveServerGFormUrl(url: string): Promise<{
+  success: boolean;
+  url: string;
+  message: string;
+}> {
+  const clean = url.trim();
+  if (!isValidGFormUrl(clean)) {
+    return {
+      success: false,
+      url: getCustomGFormUrl(),
+      message: 'Link Google Form tidak valid. Pastikan link diawali https://docs.google.com/forms/... atau https://forms.gle/...',
+    };
+  }
+
+  const normalized = normalizeGFormViewUrl(clean);
+  saveCachedGFormUrl(normalized);
+  triggerAppSync();
+
+  let savedToCloud = false;
+
+  // 1. Primary: Persist directly to Supabase Cloud Database row (__CONFIG_GFORM__)
+  try {
+    const patchRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE_DATA_PESERTA}?nip=eq.${SUPABASE_GFORM_KEY}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'apikey': SUPABASE_ANON_KEY,
+          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=representation',
+        },
+        body: JSON.stringify({ nama: normalized }),
+      }
+    );
+
+    if (patchRes.ok) {
+      const patchData = await patchRes.json().catch(() => []);
+      if (Array.isArray(patchData) && patchData.length > 0) {
+        savedToCloud = true;
+      }
+    }
+
+    if (!savedToCloud) {
+      const postRes = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE_DATA_PESERTA}`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_ANON_KEY,
+          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=representation',
+        },
+        body: JSON.stringify({
+          nip: SUPABASE_GFORM_KEY,
+          nama: normalized,
+          jenis_training: 'CONFIG',
+          departemen: 'SYSTEM',
+        }),
+      });
+      if (postRes.ok) {
+        savedToCloud = true;
+      }
+    }
+  } catch (err) {
+    console.warn('[GForm] Error saving GForm URL to Supabase:', err);
+  }
+
+  // 2. Secondary: Also save to Express server API if running
+  try {
+    const res = await fetch('/api/gform/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gformUrl: normalized }),
+    });
+    if (res.ok) {
+      await res.json().catch(() => null);
+    }
+  } catch {
+    // Ignore static hosting 404
+  }
+
+  saveCachedGFormUrl(normalized);
+  triggerAppSync();
+
+  return {
+    success: true,
+    url: normalized,
+    message: savedToCloud
+      ? 'Link Google Form baru berhasil disimpan ke Cloud Database & langsung diterapkan ke seluruh peserta!'
+      : 'Link Google Form baru berhasil disimpan dan diterapkan!',
+  };
+}
+
+export async function resetServerGFormUrl(): Promise<{
+  success: boolean;
+  url: string;
+  message: string;
+}> {
+  const res = await saveServerGFormUrl(DEFAULT_GFORM_VIEW_URL);
+  return {
+    success: res.success,
+    url: DEFAULT_GFORM_VIEW_URL,
+    message: 'Link Google Form berhasil dikembalikan ke tautan bawaan sistem untuk seluruh peserta.',
+  };
 }
 
 // Mapping of questions and participant info to Google Form entry IDs
@@ -167,10 +361,13 @@ export function buildGFormParams(result: ExamResult): URLSearchParams {
 /**
  * Generate a prefilled URL for the Google Form so user/admin can open it in new tab
  */
-export function getPrefilledGFormUrl(result: ExamResult): string {
+export function getPrefilledGFormUrl(result: ExamResult, overrideViewUrl?: string): string {
   const params = buildGFormParams(result);
-  const customView = getCustomGFormUrl();
-  return `${customView}?usp=pp_url&${params.toString()}`;
+  const rawView = overrideViewUrl && isValidGFormUrl(overrideViewUrl)
+    ? normalizeGFormViewUrl(overrideViewUrl)
+    : getCustomGFormUrl();
+  const separator = rawView.includes('?') ? '&' : '?';
+  return `${rawView}${separator}usp=pp_url&${params.toString()}`;
 }
 
 /**
