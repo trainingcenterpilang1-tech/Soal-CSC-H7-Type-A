@@ -34,7 +34,7 @@ import {
   EyeOff,
   Image as ImageIcon,
 } from 'lucide-react';
-import { Participant, Question, ExamResult, ExamConfig, SheetSyncStatus } from '../types';
+import { Participant, Question, ExamResult, ExamConfig, SheetSyncStatus, GFormSchema } from '../types';
 import { RichOptionContent, RichQuestionContent, parseImageContent } from './RichMediaContent';
 import {
   addQuestionToSheet,
@@ -63,6 +63,7 @@ import {
 import { FIREBASE_PROJECT_ID } from '../lib/firebase';
 import {
   getCustomGFormUrl,
+  getActiveGFormSchema,
   saveServerGFormUrl,
   resetServerGFormUrl,
 } from '../lib/gformService';
@@ -73,7 +74,8 @@ interface AdminDashboardProps {
   results: ExamResult[];
   config: ExamConfig;
   gformUrl?: string;
-  onUpdateGFormUrl?: (url: string) => void;
+  gformSchema?: GFormSchema | null;
+  onUpdateGFormUrl?: (url: string, schema?: GFormSchema | null) => void;
   onUpdateConfig: (config: ExamConfig) => void;
   onUpdateQuestions: (questions: Question[]) => void;
   syncStatus: SheetSyncStatus;
@@ -89,6 +91,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   results,
   config,
   gformUrl,
+  gformSchema,
   onUpdateGFormUrl,
   onUpdateConfig,
   onUpdateQuestions,
@@ -347,6 +350,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [gformUrl, isGFormDirty]);
 
+  const activeGFormSchema = gformSchema || getActiveGFormSchema(gformInput);
+  const mappedQuestionCount = Object.keys(activeGFormSchema?.questions || {}).length;
+
   const handleSaveGForm = async () => {
     setIsSavingGForm(true);
     setGformFeedback(null);
@@ -356,8 +362,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (res.success) {
         setGformInput(res.url);
         setIsGFormDirty(false);
-        onUpdateGFormUrl?.(res.url);
-        setTimeout(() => setGformFeedback(null), 5000);
+        onUpdateGFormUrl?.(res.url, res.schema);
+        setTimeout(() => setGformFeedback(null), 6000);
       }
     } catch (err: any) {
       setGformFeedback({
@@ -377,7 +383,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const res = await resetServerGFormUrl();
         setGformInput(res.url);
         setIsGFormDirty(false);
-        onUpdateGFormUrl?.(res.url);
+        onUpdateGFormUrl?.(res.url, res.schema);
         setGformFeedback({
           success: true,
           message: res.message,
@@ -1568,6 +1574,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                     )}
                     <span className="font-semibold">{gformFeedback.message}</span>
+                  </div>
+                )}
+
+                {activeGFormSchema && mappedQuestionCount > 0 && (
+                  <div className="mt-2 p-2.5 rounded-lg bg-indigo-50/70 border border-indigo-100 text-[11px] text-indigo-900 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium truncate">
+                      Struktur Form Terdeteksi: <strong>{activeGFormSchema.title || 'Google Form'}</strong>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border border-indigo-200 font-bold text-indigo-700 shrink-0">
+                      {mappedQuestionCount} Soal Terpetakan
+                    </span>
                   </div>
                 )}
               </div>

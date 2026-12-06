@@ -14,7 +14,7 @@ import {
   Sparkles,
   Lock,
 } from 'lucide-react';
-import { Participant, Question, ExamConfig, ExamResult } from '../types';
+import { Participant, Question, ExamConfig, ExamResult, GFormSchema } from '../types';
 import { submitResultToSheet } from '../lib/sheetsService';
 import { submitToGoogleForm, getPrefilledGFormUrl } from '../lib/gformService';
 import { RichOptionContent, RichQuestionContent } from './RichMediaContent';
@@ -24,6 +24,7 @@ interface ExamScreenProps {
   questions: Question[];
   config: ExamConfig;
   gformUrl?: string;
+  gformSchema?: GFormSchema | null;
   onFinishExam: (result: ExamResult, deliveredToSheet?: boolean) => void;
   onCancelExam: () => void;
 }
@@ -33,6 +34,7 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
   questions,
   config,
   gformUrl,
+  gformSchema,
   onFinishExam,
   onCancelExam,
 }) => {
@@ -159,6 +161,8 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
   configRef.current = config;
   const gformUrlRef = useRef<string | undefined>(gformUrl);
   gformUrlRef.current = gformUrl;
+  const gformSchemaRef = useRef<GFormSchema | null | undefined>(gformSchema);
+  gformSchemaRef.current = gformSchema;
   const participantRef = useRef<Participant>(participant);
   participantRef.current = participant;
   const onFinishExamRef = useRef(onFinishExam);
@@ -260,7 +264,7 @@ export const ExamScreen: React.FC<ExamScreenProps> = ({
     try {
       submitRes = await submitResultToSheet(result);
       result.deliveredToGForm = true;
-      result.gformUrl = getPrefilledGFormUrl(result, gformUrlRef.current);
+      result.gformUrl = getPrefilledGFormUrl(result, gformUrlRef.current, gformSchemaRef.current);
     } catch (e) {
       console.warn('Failed to submit result to sheet:', e);
     }

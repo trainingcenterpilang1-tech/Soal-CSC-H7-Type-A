@@ -2,6 +2,8 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { GFormSchema } from './src/types.ts';
+import { extractGFormId, getKnownGFormSchema, parseGFormHtml } from './src/lib/gformParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +32,7 @@ interface ServerConfig {
   spreadsheetId: string;
   spreadsheetUrl: string;
   gformUrl?: string;
+  gformSchema?: GFormSchema;
   googleAuthToken?: string;
   examConfig?: ExamConfig;
 }
@@ -61,6 +64,7 @@ function readServerConfig(): ServerConfig {
         spreadsheetId: (isOldId || !parsed.spreadsheetId) ? DEFAULT_SPREADSHEET_ID : parsed.spreadsheetId,
         spreadsheetUrl: (isOldId || !parsed.spreadsheetUrl) ? DEFAULT_SPREADSHEET_URL : parsed.spreadsheetUrl,
         gformUrl: typeof parsed.gformUrl === 'string' && parsed.gformUrl.trim().startsWith('http') ? parsed.gformUrl.trim() : DEFAULT_GFORM_VIEW_URL,
+        gformSchema: parsed.gformSchema && typeof parsed.gformSchema === 'object' ? parsed.gformSchema : undefined,
         googleAuthToken: parsed.googleAuthToken || undefined,
         examConfig: parsed.examConfig ? { ...DEFAULT_EXAM_CONFIG, ...parsed.examConfig } : DEFAULT_EXAM_CONFIG,
       };
@@ -93,10 +97,48 @@ if (!fs.existsSync(CONFIG_FILE)) {
   saveServerConfig(serverConfig);
 }
 
+async function inspectGFormUrlOnServer(targetUrl: string): Promise<GFormSchema | null> {
+  const clean = (targetUrl || '').trim();
+  if (!clean || !clean.startsWith('http')) return null;
+
+  const viewUrl = clean.includes('docs.google.com/forms')
+    ? clean.replace(/\/(viewform|edit|formResponse)(\?.*)?(#.*)?$/i, '/viewform')
+    : clean;
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const response = await fetch(viewUrl, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (response.ok) {
+      const html = await response.text();
+      const parsed = parseGFormHtml(html, viewUrl);
+      if (parsed && Object.keys(parsed.questions || {}).length > 0) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn('[Server] GForm inspect error:', err);
+  }
+
+  return getKnownGFormSchema(viewUrl);
+}
+
+const PERMANENT_SUPABASE_URL = 'https://dzsxnkcuzioydvsmqwcn.supabase.co';
+const PERMANENT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6c3hua2N1emlveWR2c21xd2NuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEwNjc3NDYsImV4cCI6MjEwNjY0Mzc0Nn0.ck4rpDWVzK-Pxe_c6LD8aKIbS0-kCTMRbHOVL-CQKoY';
+
 // Automatically sync persistent exam & GForm config from Supabase Cloud Database on server startup
 async function syncConfigFromSupabase() {
   try {
-    const res = await fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?select=nip,nama&nip=in.(__CONFIG_EXAM__,__CONFIG_GFORM__)`, {
+    const res = await fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?select=nip,nama&nip=in.(__CONFIG_EXAM__,__CONFIG_GFORM__,__CONFIG_GFORM_SCHEMA__)`, {
       headers: {
         'apikey': PERMANENT_SUPABASE_ANON_KEY,
         'Authorization': `Bearer ${PERMANENT_SUPABASE_ANON_KEY}`,
@@ -105,6 +147,9 @@ async function syncConfigFromSupabase() {
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
+        let liveGFormUrl: string | null = null;
+        let liveGFormSchema: GFormSchema | null = null;
+
         for (const row of data) {
           if (row?.nip === '__CONFIG_EXAM__' && row?.nama) {
             try {
@@ -115,8 +160,28 @@ async function syncConfigFromSupabase() {
               }
             } catch {}
           } else if (row?.nip === '__CONFIG_GFORM__' && typeof row?.nama === 'string' && row.nama.trim().startsWith('http')) {
-            saveServerConfig({ gformUrl: row.nama.trim() });
-            console.log('[Server] Successfully synchronized live GForm URL from Supabase Cloud Database:', row.nama.trim());
+            const trimmedUrl = row.nama.trim();
+            liveGFormUrl = trimmedUrl;
+            saveServerConfig({ gformUrl: trimmedUrl });
+            console.log('[Server] Successfully synchronized live GForm URL from Supabase Cloud Database:', trimmedUrl);
+          } else if (row?.nip === '__CONFIG_GFORM_SCHEMA__' && typeof row?.nama === 'string') {
+            try {
+              const parsedSchema = JSON.parse(row.nama) as GFormSchema;
+              if (parsedSchema && typeof parsedSchema === 'object' && parsedSchema.questions) {
+                liveGFormSchema = parsedSchema;
+              }
+            } catch {}
+          }
+        }
+
+        if (liveGFormUrl) {
+          const expectedId = extractGFormId(liveGFormUrl);
+          const schemaId = liveGFormSchema?.formId || extractGFormId(liveGFormSchema?.formUrl || '');
+          if (!liveGFormSchema || (expectedId && schemaId && expectedId !== schemaId)) {
+            liveGFormSchema = await inspectGFormUrlOnServer(liveGFormUrl);
+          }
+          if (liveGFormSchema) {
+            saveServerConfig({ gformSchema: liveGFormSchema });
           }
         }
       }
@@ -281,23 +346,50 @@ app.post('/api/exam/config', (req: Request, res: Response) => {
   });
 });
 
+// API: Inspect any Google Form URL to extract field & question entry IDs
+app.all('/api/gform/inspect', async (req: Request, res: Response) => {
+  const rawUrl = (req.method === 'POST' ? req.body?.url : req.query?.url) || '';
+  const targetUrl = String(rawUrl).trim();
+  if (!targetUrl || !targetUrl.startsWith('http') || (!targetUrl.includes('docs.google.com/forms') && !targetUrl.includes('forms.gle/'))) {
+    return res.status(400).json({ success: false, message: 'URL Google Form tidak valid.' });
+  }
+
+  const schema = await inspectGFormUrlOnServer(targetUrl);
+  if (!schema) {
+    return res.status(422).json({ success: false, message: 'Struktur pertanyaan Google Form tidak dapat dibaca.' });
+  }
+
+  return res.json({ success: true, schema });
+});
+
 // API: Get Server GForm Config
 app.get('/api/gform/config', (req: Request, res: Response) => {
+  const activeUrl = serverConfig.gformUrl || DEFAULT_GFORM_VIEW_URL;
+  const activeSchema = serverConfig.gformSchema || getKnownGFormSchema(activeUrl);
   res.json({
     success: true,
-    gformUrl: serverConfig.gformUrl || DEFAULT_GFORM_VIEW_URL,
+    gformUrl: activeUrl,
+    gformSchema: activeSchema || undefined,
   });
 });
 
 // API: Save Server GForm Config (Synchronizes across all devices/participants)
-app.post('/api/gform/config', (req: Request, res: Response) => {
-  const { gformUrl } = req.body;
+app.post('/api/gform/config', async (req: Request, res: Response) => {
+  const { gformUrl, gformSchema } = req.body;
   if (!gformUrl || typeof gformUrl !== 'string' || !gformUrl.trim().startsWith('http')) {
     return res.status(400).json({ success: false, message: 'URL Google Form tidak valid.' });
   }
 
   const cleanUrl = gformUrl.trim();
-  saveServerConfig({ gformUrl: cleanUrl });
+  const resolvedSchema =
+    (gformSchema && typeof gformSchema === 'object' && gformSchema.questions)
+      ? gformSchema
+      : await inspectGFormUrlOnServer(cleanUrl);
+
+  saveServerConfig({
+    gformUrl: cleanUrl,
+    ...(resolvedSchema ? { gformSchema: resolvedSchema } : {}),
+  });
 
   fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?nip=eq.__CONFIG_GFORM__`, {
     method: 'PATCH',
@@ -309,10 +401,23 @@ app.post('/api/gform/config', (req: Request, res: Response) => {
     body: JSON.stringify({ nama: cleanUrl }),
   }).catch(() => {});
 
+  if (resolvedSchema) {
+    fetch(`${PERMANENT_SUPABASE_URL}/rest/v1/Data_Peserta?nip=eq.__CONFIG_GFORM_SCHEMA__`, {
+      method: 'PATCH',
+      headers: {
+        'apikey': PERMANENT_SUPABASE_ANON_KEY,
+        'Authorization': `Bearer ${PERMANENT_SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ nama: JSON.stringify(resolvedSchema) }),
+    }).catch(() => {});
+  }
+
   return res.json({
     success: true,
     message: 'Link Google Form berhasil disimpan di server dan diterapkan ke seluruh peserta!',
     gformUrl: serverConfig.gformUrl,
+    gformSchema: serverConfig.gformSchema,
   });
 });
 
@@ -358,8 +463,6 @@ app.get('/api/sheets/results', (req: Request, res: Response) => {
 });
 
 // API: Permanent Supabase Data_Peserta proxy (retrieves NIP and Nama for login)
-const PERMANENT_SUPABASE_URL = 'https://dzsxnkcuzioydvsmqwcn.supabase.co';
-const PERMANENT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImR6c3hua2N1emlveWR2c21xd2NuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEwNjc3NDYsImV4cCI6MjEwNjY0Mzc0Nn0.ck4rpDWVzK-Pxe_c6LD8aKIbS0-kCTMRbHOVL-CQKoY';
 
 app.get('/api/supabase/peserta', async (req: Request, res: Response) => {
   try {
@@ -480,61 +583,72 @@ const GFORM_ENTRY_IDS = {
   } as Record<number, string>,
 };
 
-function mapJabatanToGForm(jabatan?: string): string {
-  const clean = (jabatan || '').toUpperCase();
-  if (clean.includes('GRIL') || clean.includes('GIRL') || clean === 'SCG') return 'SCG';
-  if (clean.includes('MDP')) return 'MDP OPR';
-  if (clean.includes('SDP')) return 'SDP OPR';
-  if (clean.includes('CADANGAN')) return 'CADANGAN OPR';
-  return 'SCB';
+function mapJabatanToGForm(jabatan?: string, availableOptions?: string[]): string {
+  const clean = (jabatan || '').toUpperCase().trim();
+  const isGirl = clean.includes('GRIL') || clean.includes('GIRL') || clean === 'SCG';
+  const isMdp = clean.includes('MDP');
+  const isSdp = clean.includes('SDP');
+  const isCadangan = clean.includes('CADANGAN');
+
+  if (Array.isArray(availableOptions) && availableOptions.length > 0) {
+    const exactMatch = availableOptions.find((opt) => opt.toUpperCase().trim() === clean);
+    if (exactMatch) return exactMatch;
+
+    if (isGirl) {
+      const found = availableOptions.find((opt) => {
+        const u = opt.toUpperCase();
+        return u.includes('SCG') || u.includes('GRIL') || u.includes('GIRL');
+      });
+      if (found) return found;
+    }
+    if (isMdp) {
+      const found = availableOptions.find((opt) => opt.toUpperCase().includes('MDP'));
+      if (found) return found;
+    }
+    if (isSdp) {
+      const found = availableOptions.find((opt) => opt.toUpperCase().includes('SDP'));
+      if (found) return found;
+    }
+    if (isCadangan) {
+      const found = availableOptions.find((opt) => opt.toUpperCase().includes('CADANGAN'));
+      if (found) return found;
+    }
+
+    const boyFound = availableOptions.find((opt) => {
+      const u = opt.toUpperCase();
+      return u.includes('SCB') || u.includes('BOY');
+    });
+    if (boyFound) return boyFound;
+  }
+
+  if (isGirl) return 'CALON STORE CREW GRIL (SCG)';
+  if (isMdp) return 'MDP OPR';
+  if (isSdp) return 'SDP OPR';
+  if (isCadangan) return 'CADANGAN OPR';
+  return 'CALON STORE CREW BOY (SCB)';
 }
 
-function mapJenisTestToGForm(tipeUjian?: string): string {
-  const clean = (tipeUjian || '').toUpperCase();
-  if (clean.includes('PRE')) return 'PRE TEST';
-  if (clean.includes('REMEDIAL 1')) return 'REMEDIAL 1';
-  if (clean.includes('REMEDIAL 2')) return 'REMEDIAL 2';
-  return 'POST TEST';
+function mapJenisTestToGForm(tipeUjian?: string, availableOptions?: string[]): string {
+  const clean = (tipeUjian || '').toUpperCase().trim();
+  let canonical = 'POST TEST';
+  if (clean.includes('PRE')) canonical = 'PRE TEST';
+  else if (clean.includes('REMEDIAL 1')) canonical = 'REMEDIAL 1';
+  else if (clean.includes('REMEDIAL 2')) canonical = 'REMEDIAL 2';
+
+  if (Array.isArray(availableOptions) && availableOptions.length > 0) {
+    const match = availableOptions.find((opt) => opt.toUpperCase().trim() === canonical);
+    if (match) return match;
+  }
+  return canonical;
 }
 
 app.post('/api/gform/submit', async (req: Request, res: Response) => {
-  const { result, responseUrl } = req.body;
+  const { result, responseUrl, schema: clientSchema } = req.body;
   if (!result || !result.nik) {
     return res.status(400).json({ success: false, message: 'Data hasil ujian tidak lengkap.' });
   }
 
   try {
-    const params = new URLSearchParams();
-    params.append(GFORM_ENTRY_IDS.namaLengkap, result.nama || '-');
-    params.append(GFORM_ENTRY_IDS.nik, String(result.nik || '').trim());
-    params.append(GFORM_ENTRY_IDS.cabang, 'SBY');
-    params.append(GFORM_ENTRY_IDS.namaToko, result.namaToko || 'Training Center');
-    params.append(GFORM_ENTRY_IDS.kodeToko, result.kodeToko || 'TC');
-    params.append(GFORM_ENTRY_IDS.jabatan, mapJabatanToGForm(result.jabatan));
-
-    const now = new Date();
-    const year = String(now.getFullYear());
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const day = String(now.getDate()).padStart(2, '0');
-
-    params.append(`${GFORM_ENTRY_IDS.tanggalTest}_year`, year);
-    params.append(`${GFORM_ENTRY_IDS.tanggalTest}_month`, month);
-    params.append(`${GFORM_ENTRY_IDS.tanggalTest}_day`, day);
-    params.append(GFORM_ENTRY_IDS.tanggalTest, `${year}-${month}-${day}`);
-    params.append(GFORM_ENTRY_IDS.jenisTest, mapJenisTestToGForm(result.tipeUjian));
-
-    const ansMap = result.jawabanPerSoal || {};
-    for (let q = 1; q <= 15; q++) {
-      const entryKey = GFORM_ENTRY_IDS.questions[q];
-      if (entryKey) {
-        let rawAns = (ansMap[q] || ansMap[String(q)] || '').toUpperCase().trim();
-        if (!['A', 'B', 'C', 'D'].includes(rawAns)) {
-          rawAns = 'A';
-        }
-        params.append(entryKey, rawAns);
-      }
-    }
-
     const fallbackResponseUrl = serverConfig.gformUrl
       ? serverConfig.gformUrl.replace(/\/viewform.*$/, '/formResponse')
       : GFORM_RESPONSE_URL;
@@ -542,6 +656,65 @@ app.post('/api/gform/submit', async (req: Request, res: Response) => {
     const targetResponseUrl = (responseUrl && typeof responseUrl === 'string' && responseUrl.trim().startsWith('http'))
       ? responseUrl.trim()
       : fallbackResponseUrl;
+
+    const schema: GFormSchema =
+      (clientSchema && typeof clientSchema === 'object' && clientSchema.questions)
+        ? clientSchema
+        : serverConfig.gformSchema ||
+          getKnownGFormSchema(targetResponseUrl) || {
+            formUrl: targetResponseUrl,
+            fields: {
+              namaLengkap: GFORM_ENTRY_IDS.namaLengkap,
+              nik: GFORM_ENTRY_IDS.nik,
+              cabang: GFORM_ENTRY_IDS.cabang,
+              namaToko: GFORM_ENTRY_IDS.namaToko,
+              kodeToko: GFORM_ENTRY_IDS.kodeToko,
+              jabatan: GFORM_ENTRY_IDS.jabatan,
+              tanggalTest: GFORM_ENTRY_IDS.tanggalTest,
+              jenisTest: GFORM_ENTRY_IDS.jenisTest,
+            },
+            questions: GFORM_ENTRY_IDS.questions,
+          };
+
+    const fields = schema.fields || {};
+    const opts = schema.options || {};
+    const params = new URLSearchParams();
+
+    params.append(fields.namaLengkap || GFORM_ENTRY_IDS.namaLengkap, result.nama || '-');
+    params.append(fields.nik || GFORM_ENTRY_IDS.nik, String(result.nik || '').trim());
+    params.append(fields.cabang || GFORM_ENTRY_IDS.cabang, 'SBY');
+    params.append(fields.namaToko || GFORM_ENTRY_IDS.namaToko, result.namaToko || 'Training Center');
+    params.append(fields.kodeToko || GFORM_ENTRY_IDS.kodeToko, result.kodeToko || 'TC');
+    params.append(fields.jabatan || GFORM_ENTRY_IDS.jabatan, mapJabatanToGForm(result.jabatan, opts.jabatan));
+
+    const dateField = fields.tanggalTest || GFORM_ENTRY_IDS.tanggalTest;
+    const now = new Date();
+    const year = String(now.getFullYear());
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+
+    params.append(`${dateField}_year`, year);
+    params.append(`${dateField}_month`, month);
+    params.append(`${dateField}_day`, day);
+    params.append(dateField, `${year}-${month}-${day}`);
+    params.append(fields.jenisTest || GFORM_ENTRY_IDS.jenisTest, mapJenisTestToGForm(result.tipeUjian, opts.jenisTest));
+
+    const ansMap = result.jawabanPerSoal || {};
+    const qNums = Object.keys(schema.questions || {})
+      .map((k) => Number(k))
+      .filter((n) => !isNaN(n) && n > 0)
+      .sort((a, b) => a - b);
+
+    for (const q of qNums) {
+      const entryKey = schema.questions[q];
+      if (entryKey) {
+        let rawAns = String(ansMap[q] ?? ansMap[String(q)] ?? '').toUpperCase().trim();
+        if (!['A', 'B', 'C', 'D', 'E'].includes(rawAns)) {
+          rawAns = 'A';
+        }
+        params.append(entryKey, rawAns);
+      }
+    }
 
     const response = await fetch(targetResponseUrl, {
       method: 'POST',

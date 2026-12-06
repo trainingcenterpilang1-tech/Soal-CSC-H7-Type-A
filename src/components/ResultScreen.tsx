@@ -11,7 +11,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { ExamResult, Question, ExamConfig } from '../types';
+import { ExamResult, Question, ExamConfig, GFormSchema } from '../types';
 import { getPrefilledGFormUrl } from '../lib/gformService';
 
 interface ResultScreenProps {
@@ -19,6 +19,7 @@ interface ResultScreenProps {
   questions?: Question[];
   config: ExamConfig;
   gformUrl?: string;
+  gformSchema?: GFormSchema | null;
   deliveredToSheet?: boolean;
   onGoToLeaderboard: () => void;
   onRetakeExam: () => void;
@@ -29,12 +30,13 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
   result,
   config,
   gformUrl,
+  gformSchema,
   deliveredToSheet,
   onRetakeExam,
   onBackToLogin,
 }) => {
   const isPassed = result.skor >= config.passingGrade;
-  const liveGFormHref = getPrefilledGFormUrl(result, gformUrl);
+  const liveGFormHref = getPrefilledGFormUrl(result, gformUrl, gformSchema);
 
   useEffect(() => {
     if (isPassed) {

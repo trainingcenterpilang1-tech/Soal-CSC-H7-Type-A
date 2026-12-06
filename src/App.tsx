@@ -7,7 +7,7 @@ import { LeaderboardScreen } from './components/LeaderboardScreen';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ParticipantManagement } from './components/ParticipantManagement';
 import { AdminLoginModal } from './components/AdminLoginModal';
-import { Participant, Question, ExamResult, ExamConfig, SheetSyncStatus } from './types';
+import { Participant, Question, ExamResult, ExamConfig, SheetSyncStatus, GFormSchema } from './types';
 import { DEFAULT_EXAM_CONFIG, SPREADSHEET_URL } from './data/defaultData';
 import {
   initAuth,
@@ -38,7 +38,7 @@ import {
   syncServerSpreadsheetConfig,
   SYNC_EVENT_NAME,
 } from './lib/sheetsService';
-import { fetchServerGFormUrl, getCustomGFormUrl } from './lib/gformService';
+import { fetchServerGFormConfig, getActiveGFormSchema, getCustomGFormUrl } from './lib/gformService';
 import { AlertCircle, CheckCircle2, FileSpreadsheet, Lock, Smartphone } from 'lucide-react';
 
 export default function App() {
@@ -61,6 +61,7 @@ export default function App() {
   const [results, setResults] = useState<ExamResult[]>(getCachedResults());
   const [config, setConfig] = useState<ExamConfig>(getCachedConfig());
   const [gformUrl, setGformUrl] = useState<string>(getCustomGFormUrl());
+  const [gformSchema, setGformSchema] = useState<GFormSchema | null>(() => getActiveGFormSchema(getCustomGFormUrl()));
 
   // Google Sheets Connection & Sync Status
   const [syncStatus, setSyncStatus] = useState<SheetSyncStatus>({
@@ -87,10 +88,10 @@ export default function App() {
   const syncDataFromSheets = useCallback(async (silent: boolean = false) => {
     setSyncStatus((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
-      // Sync live exam config, GForm URL & participants from Cloud Database & Google Sheets
-      const [serverCfg, serverGFormUrl, fetchedPeserta, fetchedLogin, fetchedQuestions, fetchedResults] = await Promise.all([
+      // Sync live exam config, GForm URL/Schema & participants from Cloud Database & Google Sheets
+      const [serverCfg, serverGFormCfg, fetchedPeserta, fetchedLogin, fetchedQuestions, fetchedResults] = await Promise.all([
         fetchServerExamConfig(),
-        fetchServerGFormUrl(),
+        fetchServerGFormConfig(),
         fetchDataPesertaFromSheet(),
         fetchDataLoginFromSheet(),
         fetchQuestionsFromSheet(),
@@ -100,8 +101,11 @@ export default function App() {
       if (serverCfg) {
         setConfig(serverCfg);
       }
-      if (serverGFormUrl) {
-        setGformUrl(serverGFormUrl);
+      if (serverGFormCfg) {
+        setGformUrl(serverGFormCfg.url);
+        if (serverGFormCfg.schema) {
+          setGformSchema(serverGFormCfg.schema);
+        }
       }
 
       // Synchronize both dataPeserta and dataLogin from Supabase Data_Peserta
@@ -183,9 +187,12 @@ export default function App() {
         setConfig(serverCfg);
       }
     });
-    fetchServerGFormUrl().then((serverGForm) => {
-      if (serverGForm) {
-        setGformUrl(serverGForm);
+    fetchServerGFormConfig().then((serverGFormCfg) => {
+      if (serverGFormCfg) {
+        setGformUrl(serverGFormCfg.url);
+        if (serverGFormCfg.schema) {
+          setGformSchema(serverGFormCfg.schema);
+        }
       }
     });
 
@@ -452,6 +459,7 @@ export default function App() {
                   questions={questions}
                   config={config}
                   gformUrl={gformUrl}
+                  gformSchema={gformSchema}
                   onFinishExam={handleFinishExam}
                   onCancelExam={() => {
                     if (confirm('Batalkan ujian dan kembali ke menu login?')) {
@@ -468,6 +476,7 @@ export default function App() {
                   questions={questions}
                   config={config}
                   gformUrl={gformUrl}
+                  gformSchema={gformSchema}
                   deliveredToSheet={resultDeliveredToSheet}
                   onGoToLeaderboard={() => {}}
                   onRetakeExam={() => {
@@ -511,8 +520,12 @@ export default function App() {
                 results={results}
                 config={config}
                 gformUrl={gformUrl}
-                onUpdateGFormUrl={(newUrl) => {
+                gformSchema={gformSchema}
+                onUpdateGFormUrl={(newUrl, newSchema) => {
                   setGformUrl(newUrl);
+                  if (newSchema !== undefined) {
+                    setGformSchema(newSchema);
+                  }
                   showToast('Link Google Form berhasil disimpan & diterapkan ke seluruh peserta!', 'success');
                 }}
                 onUpdateConfig={(newConfig) => {

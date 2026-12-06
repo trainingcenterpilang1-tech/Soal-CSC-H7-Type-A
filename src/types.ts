@@ -80,3 +80,25 @@ export interface SheetSyncStatus {
   isLoading: boolean;
   error: string | null;
 }
+
+export interface GFormSchema {
+  formId?: string;
+  formUrl: string;
+  title?: string;
+  fields: {
+    namaLengkap?: string;
+    nik?: string;
+    cabang?: string;
+    namaToko?: string;
+    kodeToko?: string;
+    jabatan?: string;
+    tanggalTest?: string;
+    jenisTest?: string;
+  };
+  options?: {
+    cabang?: string[];
+    jabatan?: string[];
+    jenisTest?: string[];
+  };
+  questions: Record<number, string>;
+}
